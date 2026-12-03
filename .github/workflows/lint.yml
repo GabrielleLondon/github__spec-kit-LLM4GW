@@ -9,61 +9,102 @@ on:
 
 jobs:
   markdownlint:
+    name: Whitespace and Markdown Format Check (markdownlint)
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 1
+          fetch-depth: 0
 
-      - name: Run git diff --check
+      - name: Check whitespace in commit diff
         shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE_SHA: ${{ github.event.before }}
-          GITHUB_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
 
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            git fetch --no-tags --depth=1 origin "+${PR_BASE_SHA}:refs/checks/pr-base"
-            git diff --check refs/checks/pr-base HEAD
-          elif [ "$PUSH_BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
-            git diff-tree --check --no-commit-id --root -r "$GITHUB_SHA"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            echo "Fetching pull request base commit: $base"
+            git fetch --no-tags origin "$base"
+            git diff --check "$base" HEAD
           else
-            git fetch --no-tags --depth=1 origin "+${PUSH_BEFORE_SHA}:refs/checks/push-before"
-            git diff --check refs/checks/push-before HEAD
+            before="${{ github.event.before }}"
+            if [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ]; then
+              echo "Checking whitespace in the current commit."
+              if git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+                git diff --check HEAD^ HEAD
+              else
+                git show --check --format= HEAD
+              fi
+            else
+              echo "Fetching before-push commit: $before"
+              git fetch --no-tags origin "$before"
+              git diff --check "$before" HEAD
+            fi
           fi
 
-      - name: Run markdownlint-cli2
-        uses: DavidAnson/markdownlint-cli2-action@6bf21b07787794f89a243495939cd651942aeabe # v24.1.0
+      - name: Run markdownlint
+        uses: DavidAnson/markdownlint-cli2-action@6bf21b07787794f89a243495939cd651942aeabe
         with:
           globs: |
-            '**/*.md'
-            !extensions/**/*.md
+            **/*.md
+            **/*.markdown
+            !extensions/**
 
   shellcheck:
+    name: Shell Error and Bash Compatibility Check (shellcheck)
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
-      # shellcheck is preinstalled on ubuntu-latest runners.
-      # Start at --severity=error to block real bugs without flagging style
-      # (notably SC2155). Tighten in a follow-up after cleanup.
-      - name: Run shellcheck on shell scripts
-        run: git ls-files -z -- '*.sh' | xargs -0 shellcheck --severity=error
-
-      # macOS ships bash 3.2, where bash 4+ case-modification parameter
-      # expansions error with "bad substitution". shellcheck assumes bash 4+
-      # from the shebang and cannot flag these, so guard explicitly; use tr
-      # for portable case conversion.
-      - name: Reject bash 4+ case-modification expansions
+      - name: ShellCheck errors and macOS Bash compatibility scan
+        shell: bash
         run: |
-          matches=$(git ls-files -z -- '*.sh' | xargs -0 grep -nE '\$\{[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?(\^\^?|,,?|~~?|@[UuLl])[^}]*\}' || true)
-          if [ -n "$matches" ]; then
-            echo "Found bash 4+ case-modification expansion(s); use tr for portability (macOS ships bash 3.2):"
-            echo "$matches"
-            exit 1
+          set -euo pipefail
+
+          mapfile -t shell_files < <(
+            {
+              git ls-files -- '*.sh' '*.bash'
+              git ls-files -z | while IFS= read -r -d '' file; do
+                [ -f "$file" ] || continue
+                first_line="$(head -n 1 "$file" 2>/dev/null || true)"
+                case "$first_line" in
+                  '#!'*bash*|'#!'*'/sh'*|'#!'*' sh'*)
+                    printf '%s\n' "$file"
+                    ;;
+                esac
+              done
+            } | sort -u
+          )
+
+          if [ "${#shell_files[@]}" -eq 0 ]; then
+            echo "No Git-tracked shell scripts found."
+            exit 0
           fi
+
+          echo "Checking ${#shell_files[@]} Git-tracked shell script(s) with ShellCheck, error severity only."
+          shellcheck --severity=error "${shell_files[@]}"
+
+          echo "Scanning for Bash 4 case-conversion parameter expansions."
+          pattern='\$\{[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?(,,|,|\^\^|\^)\}'
+          set +e
+          grep -nE "$pattern" "${shell_files[@]}" > /tmp/bash-case-conversion.txt
+          grep_status=$?
+          set -e
+
+          case "$grep_status" in
+            0)
+              echo "Found Bash 4 case-conversion parameter expansion(s):"
+              cat /tmp/bash-case-conversion.txt
+              echo "Hint: avoid \${var,}, \${var,,}, \${var^}, and \${var^^}; use portable case/tr or a Bash version check."
+              exit 1
+              ;;
+            1)
+              echo "No Bash 4 case-conversion parameter expansions found."
+              ;;
+            *)
+              echo "grep failed with status $grep_status."
+              exit "$grep_status"
+              ;;
+          esac

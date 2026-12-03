@@ -14,35 +14,49 @@ on:
 
 jobs:
   dependency-audit:
-    name: Dependency audit
+    name: Pinned Snapshot Audit
     if: ${{ github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: "3.14"
+          python-version: "3.12"
 
-      - name: Check committed audit requirements are current
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+
+      - name: Check pinned dependency snapshot freshness
+        shell: bash
         env:
-          DEPENDENCY_DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
-          DEPENDENCY_DIFF_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-          GENERATED_REQUIREMENTS: ${{ runner.temp }}/security-audit-requirements.txt
-        run: python .github/scripts/check_security_requirements.py
+          COMPARISON_BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+          TARGET_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+          AUDIT_MANIFEST: ${{ runner.temp }}/security-audit-requirements.txt
+        run: |
+          set -euo pipefail
+          python .github/scripts/check_security_audit_requirements.py \
+            --base "${COMPARISON_BASE}" \
+            --head "${TARGET_COMMIT}" \
+            --output "${AUDIT_MANIFEST}"
 
-      - name: Run pip-audit (committed requirements)
-        run: uvx --from pip-audit==2.10.0 pip-audit --disable-pip --require-hashes -r .github/security-audit-requirements.txt --progress-spinner off
+      - name: Audit committed dependency snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          uvx --from pip-audit==2.10.0 pip-audit \
+            --disable-pip \
+            --require-hashes \
+            -r .github/security-audit-requirements.txt \
+            --progress-spinner off
 
   dependency-audit-scheduled:
-    name: Dependency audit scheduled (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    name: Cross-Platform Re-Resolution Audit
     if: ${{ github.event_name == 'schedule' }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -51,28 +65,40 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: ${{ matrix.python-version }}
 
-      # The committed .github/security-audit-requirements.txt is generated with
-      # --universal (resolves across all interpreters/platforms) and is what
-      # push/PR/workflow_dispatch runs audit. The scheduled job instead compiles
-      # per matrix entry with --python-version so it can surface advisories in
-      # wheels that only resolve on a specific interpreter (e.g. 3.11-only) —
-      # coverage the universal file may not exercise. This broadening is
-      # intentional; non-scheduled runs trade that depth for determinism against
-      # the committed snapshot.
-      - name: Compile scheduled audit requirements
-        run: |
-          uv pip compile pyproject.toml --extra test --python-version "${{ matrix.python-version }}" --upgrade --generate-hashes --quiet --output-file "${{ runner.temp }}/spec-kit-audit-requirements.txt"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
 
-      - name: Run pip-audit (scheduled live resolution)
-        run: uvx --from pip-audit==2.10.0 pip-audit --disable-pip --require-hashes -r "${{ runner.temp }}/spec-kit-audit-requirements.txt" --progress-spinner off
+      - name: Re-resolve runtime and test dependencies
+        shell: bash
+        env:
+          AUDIT_MANIFEST: ${{ runner.temp }}/security-audit-requirements.txt
+        run: |
+          set -euo pipefail
+          uv pip compile pyproject.toml \
+            --extra test \
+            --generate-hashes \
+            --upgrade \
+            --python-version "${{ matrix.python-version }}" \
+            --output-file "${AUDIT_MANIFEST}"
+
+      - name: Audit re-resolved dependency manifest
+        shell: bash
+        env:
+          AUDIT_MANIFEST: ${{ runner.temp }}/security-audit-requirements.txt
+        run: |
+          set -euo pipefail
+          uvx --from pip-audit==2.10.0 pip-audit \
+            --disable-pip \
+            --require-hashes \
+            -r "${AUDIT_MANIFEST}" \
+            --progress-spinner off
